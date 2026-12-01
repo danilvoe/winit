@@ -21,12 +21,12 @@ use sctk::registry::{ProvidesRegistryState, RegistryState};
 use sctk::seat::pointer::ThemedPointer;
 use sctk::seat::SeatState;
 use sctk::shell::xdg::window::{Window, WindowConfigure, WindowHandler};
-use sctk::shell::xdg::XdgShell;
 use sctk::shell::WaylandSurface;
 use sctk::shm::slot::SlotPool;
 use sctk::shm::{Shm, ShmHandler};
 use sctk::subcompositor::SubcompositorState;
 
+use crate::event::{Ime, WindowEvent};
 use crate::platform_impl::wayland::clipboard::ClipboardState;
 use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::output::MonitorHandle;
@@ -34,7 +34,9 @@ use crate::platform_impl::wayland::seat::{
     PointerConstraintsState, RelativePointerState, TextInputState, WinitPointerData,
     WinitPointerDataExt, WinitSeatState,
 };
+use crate::platform_impl::wayland::shell::Shell;
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
+use crate::platform_impl::wayland::types::qt_surface_extension::SurfaceExtension;
 use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
 use crate::platform_impl::wayland::types::wp_viewporter::ViewporterState;
 use crate::platform_impl::wayland::types::xdg_activation::XdgActivationState;
@@ -72,8 +74,11 @@ pub struct WinitState {
     /// The pool where custom cursors are allocated.
     pub custom_cursor_pool: Arc<Mutex<SlotPool>>,
 
-    /// The XDG shell that is used for windows.
-    pub xdg_shell: XdgShell,
+    /// The shell protocol used for windows: `xdg_wm_base` when available, `wl_shell` otherwise.
+    pub shell: Shell,
+
+    /// Qt's extended surface protocol, which carries focus and close on Aurora's `wl_shell`.
+    pub surface_extension: Option<SurfaceExtension>,
 
     /// The currently present windows.
     pub windows: RefCell<AHashMap<WindowId, Arc<Mutex<WindowState>>>>,
@@ -230,6 +235,15 @@ impl WinitState {
         let shm = Shm::bind(globals, queue_handle).map_err(WaylandError::Bind)?;
         let custom_cursor_pool = Arc::new(Mutex::new(SlotPool::new(2, &shm).unwrap()));
 
+        let shell = Shell::bind(globals, queue_handle).map_err(WaylandError::Bind)?;
+        let surface_extension = match SurfaceExtension::new(globals, queue_handle) {
+            Ok(extension) => Some(extension),
+            Err(error) => {
+                tracing::debug!("qt_surface_extension is not available: {error:?}");
+                None
+            },
+        };
+
         Ok(Self {
             registry_state,
             compositor_state: Arc::new(compositor_state),
@@ -241,7 +255,8 @@ impl WinitState {
             shm,
             custom_cursor_pool,
 
-            xdg_shell: XdgShell::bind(globals, queue_handle).map_err(WaylandError::Bind)?,
+            shell,
+            surface_extension,
             xdg_activation: XdgActivationState::bind(globals, queue_handle).ok(),
 
             windows: Default::default(),
@@ -323,6 +338,96 @@ impl WinitState {
         };
 
         updates[pos].close_window = true;
+    }
+
+    /// Apply a `wl_shell_surface.configure` to the window owning `surface`.
+    ///
+    /// `size` is `None` when the compositor only named the edges being dragged, in which case the
+    /// client keeps the surface size it chose.
+    pub fn configure_wl_shell(&mut self, surface: &WlSurface, size: Option<(u32, u32)>) {
+        let window_id = super::make_wid(surface);
+
+        let resized = match self.windows.get_mut().get(&window_id) {
+            Some(window) => match window.lock() {
+                Ok(mut window) => window.configure_wl_shell(size),
+                Err(_) => {
+                    tracing::warn!("the window state lock is poisoned, dropping the configure");
+                    return;
+                },
+            },
+            None => {
+                tracing::debug!("configure for an unknown wl_shell surface {window_id:?}");
+                return;
+            },
+        };
+
+        let pos = if let Some(pos) =
+            self.window_compositor_updates.iter().position(|update| update.window_id == window_id)
+        {
+            pos
+        } else {
+            self.window_compositor_updates.push(WindowCompositorUpdate::new(window_id));
+            self.window_compositor_updates.len() - 1
+        };
+        self.window_compositor_updates[pos].resized |= resized;
+
+        if let Some(requests) = self.window_requests.get_mut().get(&window_id) {
+            requests.redraw_requested.store(true, Ordering::Relaxed);
+        }
+        self.dispatched_events = true;
+    }
+
+    /// The compositor asked for the window owning `surface` to be closed.
+    pub fn request_close_window(&mut self, surface: &WlSurface) {
+        let window_id = super::make_wid(surface);
+        Self::queue_close(&mut self.window_compositor_updates, window_id);
+        self.dispatched_events = true;
+    }
+
+    /// Qt reported whether the window owning `surface` is on screen.
+    pub fn set_qt_visibility(&mut self, surface: &WlSurface, focused: bool, raw_visibility: i32) {
+        let window_id = super::make_wid(surface);
+
+        let changed = match self.windows.get_mut().get(&window_id) {
+            Some(window) => match window.lock() {
+                Ok(mut window) => window.set_qt_visibility(focused, raw_visibility),
+                Err(_) => {
+                    tracing::warn!("the window state lock is poisoned, dropping the visibility");
+                    return;
+                },
+            },
+            None => {
+                tracing::debug!("visibility for an unknown wl_shell surface {window_id:?}");
+                return;
+            },
+        };
+
+        if !changed {
+            return;
+        }
+
+        self.events_sink.push_window_event(WindowEvent::Focused(focused), window_id);
+        self.dispatched_events = true;
+
+        // A keyboard that stays up under a hidden window keeps a composition nobody can see, and
+        // `wl_shell` has no text-input-v3 to turn off. The Maliit bridge pushes its own
+        // `Disabled` when its worker stops; the desktop path reports through the boundary ticket.
+        if !focused {
+            let update = match self.windows.get_mut().get(&window_id) {
+                Some(window) => match window.lock() {
+                    Ok(mut window) if window.ime_allowed() => Some(window.set_ime_allowed(false)),
+                    _ => None,
+                },
+                None => None,
+            };
+            if let Some(sequence) = update.and_then(|update| update.boundary) {
+                self.events_sink.push_window_event_at(
+                    sequence,
+                    WindowEvent::Ime(Ime::Disabled),
+                    window_id,
+                );
+            }
+        }
     }
 }
 

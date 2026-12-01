@@ -11,8 +11,7 @@ use sctk::reexports::client::{Proxy, QueueHandle};
 
 use sctk::compositor::{CompositorState, Region, SurfaceData};
 use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
-use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
-use sctk::shell::WaylandSurface;
+use sctk::shell::xdg::window::WindowDecorations;
 
 use tracing::warn;
 
@@ -30,6 +29,7 @@ use crate::window::{
 
 use super::event_loop::sink::EventSink;
 use super::output::MonitorHandle;
+use super::shell::ShellWindow;
 use super::state::WinitState;
 use super::types::xdg_activation::XdgActivationTokenData;
 use super::{ActiveEventLoop, WaylandError, WindowId};
@@ -40,8 +40,11 @@ pub use state::WindowState;
 
 /// The Wayland window.
 pub struct Window {
-    /// Reference to the underlying SCTK window.
-    window: SctkWindow,
+    /// The underlying top-level window of whichever shell the compositor offered.
+    ///
+    /// Boxed because an `xdg_toplevel` window is much larger than the X11 window it sits beside in
+    /// the platform enum.
+    window: Box<ShellWindow>,
 
     /// Window id.
     window_id: WindowId,
@@ -104,8 +107,8 @@ impl Window {
             WindowDecorations::RequestClient
         };
 
-        let window =
-            state.xdg_shell.create_window(surface.clone(), default_decorations, &queue_handle);
+        let window = state.shell.create_window(surface.clone(), default_decorations, &queue_handle);
+        let is_xdg = window.is_xdg();
 
         let mut window_state = WindowState::new(
             event_loop_window_target.connection.clone(),
@@ -115,6 +118,29 @@ impl Window {
             window.clone(),
             attributes.preferred_theme,
         );
+
+        // The window's events reach the keyboard bridge and the first frame through the same
+        // sink, so grab it before the window state owns it.
+        let window_events_sink = state.window_events_sink.clone();
+
+        #[cfg(feature = "wayland-maliit")]
+        if !is_xdg {
+            // The bridge connects lazily on the first text field: a session bus without Maliit
+            // must not delay the first frame.
+            let window_id = super::make_wid(&surface);
+            window_state.set_maliit(Some(super::maliit_ime::MaliitInputMethod::new(
+                window_id,
+                window_events_sink.clone(),
+                event_loop_window_target.event_loop_awakener.clone(),
+            )));
+        }
+
+        // Qt's extended surface is the only source of focus and close events on `wl_shell`.
+        if !is_xdg {
+            window_state.extended_surface = state.surface_extension.as_ref().map(|extension| {
+                extension.get_extended_surface(window.wl_surface(), &queue_handle)
+            });
+        }
 
         // Set transparency hint.
         window_state.set_transparent(attributes.transparent);
@@ -126,7 +152,7 @@ impl Window {
 
         // Set the app_id.
         if let Some(name) = attributes.platform_specific.name.map(|name| name.general) {
-            window.set_app_id(name);
+            window.set_app_id(&name);
         }
 
         // Set the window title.
@@ -142,10 +168,12 @@ impl Window {
         // Non-resizable implies that the min and max sizes are set to the same value.
         window_state.set_resizable(attributes.resizable);
 
-        // Set startup mode.
+        // Set startup mode. `wl_shell` surfaces stay unmapped until the client asks for a state,
+        // so its `set_top_level` is the mapping request the `xdg` path gets from the compositor.
         match attributes.fullscreen.map(Into::into) {
             Some(Fullscreen::Exclusive(_)) => {
                 warn!("`Fullscreen::Exclusive` is ignored on Wayland");
+                window.set_top_level();
             },
             #[cfg_attr(not(x11_platform), allow(clippy::bind_instead_of_map))]
             Some(Fullscreen::Borderless(monitor)) => {
@@ -155,10 +183,10 @@ impl Window {
                     PlatformMonitorHandle::X(_) => None,
                 });
 
-                window.set_fullscreen(output.as_ref())
+                window_state.set_fullscreen(true, output.as_ref());
             },
-            _ if attributes.maximized => window.set_maximized(),
-            _ => (),
+            _ if attributes.maximized => window_state.set_maximized(true),
+            _ => window.set_top_level(),
         };
 
         match attributes.cursor {
@@ -196,8 +224,6 @@ impl Window {
         state.window_requests.get_mut().insert(window_id, window_requests.clone());
 
         // Setup the event sync to insert `WindowEvents` right from the window.
-        let window_events_sink = state.window_events_sink.clone();
-
         let mut wayland_source = event_loop_window_target.wayland_dispatcher.as_source_mut();
         let event_queue = wayland_source.queue();
 
@@ -206,11 +232,14 @@ impl Window {
             os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(error))))
         })?;
 
-        // XXX Wait for the initial configure to arrive.
-        while !window_state.lock().unwrap().is_configured() {
-            event_queue.blocking_dispatch(&mut state).map_err(|error| {
-                os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(error))))
-            })?;
+        // XXX Wait for the initial configure to arrive. `wl_shell` has no initial configure: the
+        // surface is mapped with the size the client commits, and only later resizes produce one.
+        if is_xdg {
+            while !window_state.lock().unwrap().is_configured() {
+                event_queue.blocking_dispatch(&mut state).map_err(|error| {
+                    os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(error))))
+                })?;
+            }
         }
 
         // Wake-up event loop, so it'll send initial redraw requested.
@@ -218,7 +247,7 @@ impl Window {
         event_loop_awakener.ping();
 
         Ok(Self {
-            window,
+            window: Box::new(window),
             display,
             monitors,
             window_id,
@@ -234,7 +263,8 @@ impl Window {
     }
 
     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
-        NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
+        let toplevel = self.window.xdg_toplevel()?;
+        NonNull::new(toplevel.id().as_ptr().cast())
     }
 }
 
@@ -441,46 +471,27 @@ impl Window {
             return;
         }
 
-        self.window.set_minimized();
+        self.window_state.lock().unwrap().set_minimized();
     }
 
     #[inline]
     pub fn is_maximized(&self) -> bool {
-        self.window_state
-            .lock()
-            .unwrap()
-            .last_configure
-            .as_ref()
-            .map(|last_configure| last_configure.is_maximized())
-            .unwrap_or_default()
+        self.window_state.lock().unwrap().is_maximized()
     }
 
     #[inline]
     pub fn set_maximized(&self, maximized: bool) {
-        if maximized {
-            self.window.set_maximized()
-        } else {
-            self.window.unset_maximized()
-        }
+        self.window_state.lock().unwrap().set_maximized(maximized);
     }
 
     #[inline]
     pub(crate) fn fullscreen(&self) -> Option<Fullscreen> {
-        let is_fullscreen = self
-            .window_state
-            .lock()
-            .unwrap()
-            .last_configure
-            .as_ref()
-            .map(|last_configure| last_configure.is_fullscreen())
-            .unwrap_or_default();
-
-        if is_fullscreen {
-            let current_monitor = self.current_monitor().map(PlatformMonitorHandle::Wayland);
-            Some(Fullscreen::Borderless(current_monitor))
-        } else {
-            None
+        if !self.window_state.lock().unwrap().is_fullscreen() {
+            return None;
         }
+
+        let current_monitor = self.current_monitor().map(PlatformMonitorHandle::Wayland);
+        Some(Fullscreen::Borderless(current_monitor))
     }
 
     #[inline]
@@ -497,9 +508,9 @@ impl Window {
                     PlatformMonitorHandle::X(_) => None,
                 });
 
-                self.window.set_fullscreen(output.as_ref())
+                self.window_state.lock().unwrap().set_fullscreen(true, output.as_ref());
             },
-            None => self.window.unset_fullscreen(),
+            None => self.window_state.lock().unwrap().set_fullscreen(false, None),
         }
     }
 
@@ -969,16 +980,19 @@ mod requested_ime_publication_tests {
         }
         protocol.append_ordered(&mut synthetic.lock().unwrap());
         delivered.extend(protocol.drain_deliverable());
-        assert_eq!(delivered.into_iter().map(|(event, _)| event).collect::<Vec<_>>(), vec![
-            Event::WindowEvent {
-                window_id: crate::window::WindowId(window),
-                event: WindowEvent::ImeResetCompleted { request_id: 7 },
-            },
-            Event::WindowEvent {
-                window_id: crate::window::WindowId(window),
-                event: WindowEvent::Ime(Ime::Preedit("new".into(), Some((3, 3)))),
-            },
-        ]);
+        assert_eq!(
+            delivered.into_iter().map(|(event, _)| event).collect::<Vec<_>>(),
+            vec![
+                Event::WindowEvent {
+                    window_id: crate::window::WindowId(window),
+                    event: WindowEvent::ImeResetCompleted { request_id: 7 },
+                },
+                Event::WindowEvent {
+                    window_id: crate::window::WindowId(window),
+                    event: WindowEvent::Ime(Ime::Preedit("new".into(), Some((3, 3)))),
+                },
+            ]
+        );
     }
 
     #[test]

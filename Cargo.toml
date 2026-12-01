@@ -70,6 +70,9 @@ wayland = [
     "percent-encoding",
 ]
 wayland-dlopen = ["wayland-backend/dlopen"]
+# Aurora 5.1 has no `zwp_text_input_v3`; its keyboard is Maliit over D-Bus. Off by default:
+# the dependency is a vendored libdbus, which only the device build needs.
+wayland-maliit = ["wayland", "dep:dbus"]
 wayland-csd-adwaita = ["sctk-adwaita", "sctk-adwaita/ab_glyph"]
 wayland-csd-adwaita-crossfont = ["sctk-adwaita", "sctk-adwaita/crossfont"]
 wayland-csd-adwaita-notitle = ["sctk-adwaita"]
@@ -257,6 +260,7 @@ features = [
 ahash = { version = "0.8.7", features = ["no-rng"], optional = true }
 bytemuck = { version = "1.13.1", default-features = false, optional = true }
 calloop = "0.13.0"
+dbus = { version = "0.9.12", optional = true, features = ["vendored"] }
 libc = "0.2.64"
 memmap2 = { version = "0.9.0", optional = true }
 percent-encoding = { version = "2.0", optional = true }

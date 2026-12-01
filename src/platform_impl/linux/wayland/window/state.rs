@@ -8,6 +8,7 @@ use ahash::HashSet;
 use tracing::{info, warn};
 
 use sctk::reexports::client::backend::ObjectId;
+use sctk::reexports::client::protocol::wl_output::WlOutput;
 use sctk::reexports::client::protocol::wl_seat::WlSeat;
 use sctk::reexports::client::protocol::wl_shm::WlShm;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
@@ -22,18 +23,20 @@ use sctk::reexports::protocols::xdg::shell::client::xdg_toplevel::ResizeEdge as 
 
 use sctk::compositor::{CompositorState, Region, SurfaceData, SurfaceDataExt};
 use sctk::seat::pointer::{PointerDataExt, ThemedPointer};
-use sctk::shell::xdg::window::{DecorationMode, Window, WindowConfigure};
-use sctk::shell::xdg::XdgSurface;
-use sctk::shell::WaylandSurface;
+use sctk::shell::xdg::window::{DecorationMode, WindowConfigure};
 use sctk::shm::slot::SlotPool;
 use sctk::shm::Shm;
 use sctk::subcompositor::SubcompositorState;
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur::OrgKdeKwinBlur;
+use wayland_protocols_plasma::surface_extension::client::qt_extended_surface::QtExtendedSurface;
 
 use crate::cursor::CustomCursor as RootCustomCursor;
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use crate::error::{ExternalError, NotSupportedError};
+#[cfg(feature = "wayland-maliit")]
+use crate::platform_impl::wayland::maliit_ime::MaliitInputMethod;
 use crate::platform_impl::wayland::logical_to_physical_rounded;
+use crate::platform_impl::wayland::shell::ShellWindow;
 use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
 use crate::platform_impl::{PlatformCustomCursor, WindowId};
@@ -170,6 +173,20 @@ pub struct WindowState {
     /// The last received configure.
     pub last_configure: Option<WindowConfigure>,
 
+    /// Whether the window has been configured at all. `wl_shell` has no initial configure, so a
+    /// window there is configured as soon as it has the size the client chose.
+    configured: bool,
+
+    /// Whether the window is fullscreen. `xdg` reports it in `last_configure`; `wl_shell` has no
+    /// state event, so the last request is the only source.
+    wl_fullscreen: bool,
+
+    /// Whether the window is maximized, for the same reason as [`Self::wl_fullscreen`].
+    wl_maximized: bool,
+
+    /// The last `qt_extended_surface.onscreen_visibility` value and the focus it implied.
+    qt_visibility: Option<(i32, bool)>,
+
     /// The pointers observed on the window.
     pub pointers: Vec<Weak<ThemedPointer<WinitPointerData>>>,
 
@@ -271,8 +288,19 @@ pub struct WindowState {
     /// The value is the serial of the event triggered moved.
     has_pending_move: Option<u32>,
 
-    /// The underlying SCTK window.
-    pub window: Window,
+    /// The Maliit keyboard bridge, when the `wayland-maliit` feature is on and the window is a
+    /// `wl_shell` one.
+    #[cfg(feature = "wayland-maliit")]
+    maliit_ime: Option<MaliitInputMethod>,
+
+    /// Qt's extended surface, when the compositor offers `qt_surface_extension`.
+    ///
+    /// Kept alive for the window's lifetime: dropping it would stop the compositor's visibility
+    /// and close events.
+    pub extended_surface: Option<QtExtendedSurface>,
+
+    /// The underlying top-level window of whichever shell the compositor offered.
+    pub window: ShellWindow,
 
     // NOTE: The spec says that destroying parent(`window` in our case), will unmap the
     // subsurfaces. Thus to achieve atomic unmap of the client, drop the decorations
@@ -289,7 +317,7 @@ impl WindowState {
         queue_handle: &QueueHandle<WinitState>,
         winit_state: &WinitState,
         initial_size: Size,
-        window: Window,
+        window: ShellWindow,
         theme: Option<Theme>,
     ) -> Self {
         let compositor = winit_state.compositor_state.clone();
@@ -312,7 +340,11 @@ impl WindowState {
             cursor_grab_mode: GrabState::new(),
             selected_cursor: Default::default(),
             cursor_visible: true,
+            configured: false,
             decorate: true,
+            extended_surface: None,
+            #[cfg(feature = "wayland-maliit")]
+            maliit_ime: None,
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
@@ -343,6 +375,9 @@ impl WindowState {
             title: String::default(),
             transparent: false,
             viewport,
+            wl_fullscreen: false,
+            wl_maximized: false,
+            qt_visibility: None,
             window,
         }
     }
@@ -399,13 +434,14 @@ impl WindowState {
             self.stateless_size = self.size;
         }
 
-        if let Some(subcompositor) = subcompositor.as_ref().filter(|_| {
+        let frame_window = self.window.xdg().cloned().filter(|_| {
             configure.decoration_mode == DecorationMode::Client
                 && self.frame.is_none()
                 && !self.csd_fails
-        }) {
+        });
+        if let (Some(subcompositor), Some(frame_window)) = (subcompositor.as_ref(), frame_window) {
             match WinitFrame::new(
-                &self.window,
+                &frame_window,
                 shm,
                 #[cfg(feature = "sctk-adwaita")]
                 self.compositor.clone(),
@@ -517,6 +553,7 @@ impl WindowState {
 
         // NOTE: Set the configure before doing a resize, since we query it during it.
         self.last_configure = Some(configure);
+        self.configured = true;
 
         if state_change_requires_resize || new_size != self.inner_size() {
             self.resize(new_size);
@@ -554,13 +591,11 @@ impl WindowState {
 
     /// Start interacting drag resize.
     pub fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
-        let xdg_toplevel = self.window.xdg_toplevel();
-
         // TODO(kchibisov) handle touch serials.
         self.apply_on_pointer(|_, data| {
             let serial = data.latest_button_serial();
             let seat = data.seat();
-            xdg_toplevel.resize(seat, serial, direction.into());
+            self.window.resize(seat, serial, direction);
         });
 
         Ok(())
@@ -568,12 +603,11 @@ impl WindowState {
 
     /// Start the window drag.
     pub fn drag_window(&self) -> Result<(), ExternalError> {
-        let xdg_toplevel = self.window.xdg_toplevel();
         // TODO(kchibisov) handle touch serials.
         self.apply_on_pointer(|_, data| {
             let serial = data.latest_button_serial();
             let seat = data.seat();
-            xdg_toplevel._move(seat, serial);
+            self.window.move_(seat, serial);
         });
 
         Ok(())
@@ -592,9 +626,9 @@ impl WindowState {
         updates: &mut Vec<WindowCompositorUpdate>,
     ) -> Option<bool> {
         match self.frame.as_mut()?.on_click(timestamp, click, pressed)? {
-            FrameAction::Minimize => self.window.set_minimized(),
-            FrameAction::Maximize => self.window.set_maximized(),
-            FrameAction::UnMaximize => self.window.unset_maximized(),
+            FrameAction::Minimize => self.set_minimized(),
+            FrameAction::Maximize => self.set_maximized(true),
+            FrameAction::UnMaximize => self.set_maximized(false),
             FrameAction::Close => WinitState::queue_close(updates, window_id),
             FrameAction::Move => self.has_pending_move = Some(serial),
             FrameAction::Resize(edge) => {
@@ -610,7 +644,9 @@ impl WindowState {
                     ResizeEdge::BottomRight => XdgResizeEdge::BottomRight,
                     _ => return None,
                 };
-                self.window.resize(seat, serial, edge);
+                if let Some(window) = self.window.xdg() {
+                    window.resize(seat, serial, edge);
+                }
             },
             FrameAction::ShowMenu(x, y) => self.window.show_window_menu(seat, serial, (x, y)),
             _ => (),
@@ -685,9 +721,12 @@ impl WindowState {
     }
 
     /// Whether the window is focused by any seat.
+    ///
+    /// `wl_shell` clients also learn focus from Qt's `onscreen_visibility`, which is what Aurora's
+    /// compositor sends when the window is minimized or restored.
     #[inline]
     pub fn has_focus(&self) -> bool {
-        !self.seat_focus.is_empty()
+        !self.seat_focus.is_empty() || self.qt_visibility.is_some_and(|(_, focused)| focused)
     }
 
     /// Whether the IME is allowed.
@@ -705,11 +744,101 @@ impl WindowState {
     /// Whether the window received initial configure event from the compositor.
     #[inline]
     pub fn is_configured(&self) -> bool {
-        self.last_configure.is_some()
+        self.configured || self.last_configure.is_some()
+    }
+
+    /// Install the Maliit bridge this window uses for its on-screen keyboard.
+    #[cfg(feature = "wayland-maliit")]
+    pub(crate) fn set_maliit(&mut self, maliit: Option<MaliitInputMethod>) {
+        self.maliit_ime = maliit;
+    }
+
+    /// Apply a `wl_shell_surface.configure`.
+    ///
+    /// `size` is `None` when the compositor only named the edges being dragged. `wl_shell` has no
+    /// window state event, so a size the compositor imposes is also the window's normal size.
+    /// Returns whether the window size changed.
+    pub fn configure_wl_shell(&mut self, size: Option<(u32, u32)>) -> bool {
+        self.configured = true;
+
+        let Some((width, height)) = size else { return false };
+        let new_size = LogicalSize::new(width, height);
+        self.stateless_size = new_size;
+
+        if new_size == self.size {
+            return false;
+        }
+
+        self.resize(new_size);
+        true
+    }
+
+    /// Record Qt's `onscreen_visibility` for this window.
+    ///
+    /// Returns whether the focus it implies changed. `raw` is kept so an unchanged value does not
+    /// produce a second `Focused` event.
+    pub fn set_qt_visibility(&mut self, focused: bool, raw: i32) -> bool {
+        if self.qt_visibility == Some((raw, focused)) {
+            return false;
+        }
+
+        self.qt_visibility = Some((raw, focused));
+        true
+    }
+
+    /// Ask for the window to be minimized.
+    pub fn set_minimized(&self) {
+        self.window.set_minimized();
+    }
+
+    /// Ask for the window to be maximized or restored.
+    pub fn set_maximized(&mut self, maximized: bool) {
+        self.wl_maximized = maximized;
+        if maximized {
+            self.wl_fullscreen = false;
+            self.window.set_maximized();
+        } else {
+            self.window.unset_maximized();
+        }
+    }
+
+    /// Whether the window is maximized. `xdg` reports the state in its configure; `wl_shell`
+    /// leaves the last request as the only source.
+    #[inline]
+    pub fn is_maximized(&self) -> bool {
+        self.last_configure
+            .as_ref()
+            .map(|configure| configure.is_maximized())
+            .unwrap_or(self.wl_maximized)
+    }
+
+    /// Ask for the window to be fullscreen or restored.
+    pub fn set_fullscreen(&mut self, fullscreen: bool, output: Option<&WlOutput>) {
+        self.wl_fullscreen = fullscreen;
+        if fullscreen {
+            self.wl_maximized = false;
+            self.window.set_fullscreen(output);
+        } else {
+            self.window.unset_fullscreen();
+        }
+    }
+
+    /// Whether the window is fullscreen. See [`Self::is_maximized`] for the `wl_shell` fallback.
+    #[inline]
+    pub fn is_fullscreen(&self) -> bool {
+        self.last_configure
+            .as_ref()
+            .map(|configure| configure.is_fullscreen())
+            .unwrap_or(self.wl_fullscreen)
     }
 
     #[inline]
     pub fn is_decorated(&mut self) -> bool {
+        // `wl_shell` has no decorations and no request to add or remove them.
+        if !self.window.is_xdg() {
+            return false;
+        }
+
         let csd = self
             .last_configure
             .as_ref()
@@ -828,13 +957,9 @@ impl WindowState {
         // Reload the hint.
         self.reload_transparency_hint();
 
-        // Set the window geometry.
-        self.window.xdg_surface().set_window_geometry(
-            x,
-            y,
-            outer_size.width as i32,
-            outer_size.height as i32,
-        );
+        // Set the window geometry. `wl_shell` has no such request: its whole surface is the
+        // window, so the wrapper ignores the call there.
+        self.window.set_window_geometry(x, y, outer_size.width as i32, outer_size.height as i32);
 
         // Update the target viewport, this is used if and only if fractional scaling is in use.
         if let Some(viewport) = self.viewport.as_ref() {
@@ -1111,6 +1236,11 @@ impl WindowState {
 
         self.decorate = decorate;
 
+        if !self.window.is_xdg() {
+            tracing::debug!("wl_shell has no decorations, ignoring `set_decorations`");
+            return;
+        }
+
         match self.last_configure.as_ref().map(|configure| configure.decoration_mode) {
             Some(DecorationMode::Server) if !self.decorate => {
                 // To disable decorations we should request client and hide the frame.
@@ -1162,6 +1292,17 @@ impl WindowState {
     /// by any seat.
     pub(crate) fn set_ime_allowed(&mut self, allowed: bool) -> ImeStateUpdate {
         self.ime_allowed = allowed;
+
+        // Aurora's keyboard is Maliit: there is no text-input-v3 to enable, and the bridge owns
+        // the protocol traffic. The desktop path keeps using `text_inputs` below.
+        #[cfg(feature = "wayland-maliit")]
+        if let Some(maliit) = self.maliit_ime.as_ref() {
+            if allowed {
+                maliit.show();
+            } else {
+                maliit.hide();
+            }
+        }
         if !allowed {
             self.ime_surrounding_text = None;
         }
@@ -1435,7 +1576,7 @@ impl WindowState {
 
         // NOTE: When fractional scaling is not used update the buffer scale.
         if self.fractional_scale.is_none() {
-            let _ = self.window.set_buffer_scale(self.scale_factor as _);
+            self.window.set_buffer_scale(self.scale_factor as u32);
         }
 
         if let Some(frame) = self.frame.as_mut() {

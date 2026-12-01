@@ -17,8 +17,11 @@ pub use window::Window;
 
 pub(crate) mod clipboard;
 mod event_loop;
+#[cfg(feature = "wayland-maliit")]
+pub(crate) mod maliit_ime;
 mod output;
 mod seat;
+mod shell;
 mod state;
 mod types;
 mod window;

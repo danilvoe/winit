@@ -47,3 +47,9 @@ changelog entry.
 - On Wayland, add `ActiveEventLoopExtWayland::clipboard` and `platform::wayland::Clipboard`, which
   read and write text on the clipboard through winit's data device, so toolkits don't need to bind
   a second one.
+- On Wayland, fall back to the deprecated `wl_shell` protocol when the compositor has no
+  `xdg_wm_base` (Aurora OS 5.1), using Qt's `qt_surface_extension` for close and visibility
+  events.
+- On Wayland, add the `wayland-maliit` feature, which drives Aurora's Maliit on-screen keyboard
+  over D-Bus when the compositor has no `zwp_text_input_v3`. Off by default: it needs a vendored
+  `libdbus`.
