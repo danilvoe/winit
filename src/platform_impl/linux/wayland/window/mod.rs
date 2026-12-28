@@ -885,6 +885,20 @@ impl WindowRequests {
     }
 }
 
+impl std::str::FromStr for Theme {
+    type Err = ();
+
+    fn from_str(theme: &str) -> Result<Self, Self::Err> {
+        if theme.eq_ignore_ascii_case("dark") {
+            Ok(Self::Dark)
+        } else if theme.eq_ignore_ascii_case("light") {
+            Ok(Self::Light)
+        } else {
+            Err(())
+        }
+    }
+}
+
 impl TryFrom<&str> for Theme {
     type Error = ();
 
@@ -895,13 +909,7 @@ impl TryFrom<&str> for Theme {
     /// assert_eq!("lIghT".try_into(), Ok(Theme::Light));
     /// ```
     fn try_from(theme: &str) -> Result<Self, Self::Error> {
-        if theme.eq_ignore_ascii_case("dark") {
-            Ok(Self::Dark)
-        } else if theme.eq_ignore_ascii_case("light") {
-            Ok(Self::Light)
-        } else {
-            Err(())
-        }
+        theme.parse()
     }
 }
 

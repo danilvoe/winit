@@ -109,8 +109,8 @@ impl XConnection {
                  WINIT_X11_SCALE_FACTOR"
             )
         }
-        let dpi_env = env::var("WINIT_X11_SCALE_FACTOR").ok().map_or_else(
-            || EnvVarDPI::NotSet,
+        let dpi_env = env::var("WINIT_X11_SCALE_FACTOR").ok().map_or(
+            EnvVarDPI::NotSet,
             |var| {
                 if var.to_lowercase() == "randr" {
                     EnvVarDPI::Randr
