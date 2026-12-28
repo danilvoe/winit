@@ -53,3 +53,9 @@ changelog entry.
 - On Wayland, add the `wayland-maliit` feature, which drives Aurora's Maliit on-screen keyboard
   over D-Bus when the compositor has no `zwp_text_input_v3`. Off by default: it needs a vendored
   `libdbus`.
+- On Wayland with `wayland-maliit`, send Maliit the focused field's purpose and caret rectangle
+  through `updateWidgetInformation` (hiding text and the caret for password fields), deliver
+  `updatePreedit`, Qt key events and `imInitiatedHide`/`activationLostEvent`, and reconnect when
+  Maliit restarts or the session bus hides its address. Add
+  `WindowExtWayland::ime_keyboard_inset`, which reports the keyboard's bottom inset in logical
+  points from `updateInputMethodArea`, so applications can keep content above the keyboard.

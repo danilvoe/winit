@@ -442,6 +442,15 @@ pub trait WindowExtWayland {
     ///
     /// [`Ime::Commit`]: crate::event::Ime::Commit
     fn take_ime_delete_surrounding(&self) -> Option<ImeDeleteSurrounding>;
+
+    /// The on-screen keyboard's inset from the bottom of the window, in logical points.
+    ///
+    /// Aurora's Maliit keyboard overlays the window instead of resizing it. The application
+    /// should keep text fields and dialogs above this inset. Returns `0.0` when the keyboard is
+    /// hidden, on a compositor without Maliit, and on X11.
+    fn ime_keyboard_inset(&self) -> f32 {
+        0.0
+    }
 }
 
 impl WindowExtWayland for Window {
@@ -476,6 +485,14 @@ impl WindowExtWayland for Window {
             crate::platform_impl::Window::X(_) => None,
             #[cfg(wayland_platform)]
             crate::platform_impl::Window::Wayland(window) => window.take_ime_delete_surrounding(),
+        }
+    }
+    fn ime_keyboard_inset(&self) -> f32 {
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(_) => 0.0,
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(window) => window.ime_keyboard_inset(),
         }
     }
     #[inline]

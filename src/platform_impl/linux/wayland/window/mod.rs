@@ -709,6 +709,13 @@ impl Window {
     }
 
     #[inline]
+    pub fn ime_keyboard_inset(&self) -> f32 {
+        let window_state = self.window_state.lock().unwrap();
+        let height = window_state.inner_size().height;
+        window_state.ime_keyboard_inset(height)
+    }
+
+    #[inline]
     pub fn reset_ime(&self) {
         let mut window_state = self.window_state.lock().unwrap();
         if window_state.ime_allowed() {

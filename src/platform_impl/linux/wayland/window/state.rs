@@ -735,6 +735,22 @@ impl WindowState {
         self.ime_allowed
     }
 
+    /// The on-screen keyboard's inset from the bottom edge of a window of the given logical
+    /// height, in logical units. Zero when no keyboard is shown or this is not an Aurora window.
+    pub fn ime_keyboard_inset(&self, window_height_logical: u32) -> f32 {
+        #[cfg(feature = "wayland-maliit")]
+        {
+            self.maliit_ime
+                .as_ref()
+                .map_or(0.0, |maliit| maliit.keyboard_inset(window_height_logical))
+        }
+        #[cfg(not(feature = "wayland-maliit"))]
+        {
+            let _ = window_height_logical;
+            0.0
+        }
+    }
+
     /// Get the size of the window.
     #[inline]
     pub fn inner_size(&self) -> LogicalSize<u32> {
@@ -1404,6 +1420,10 @@ impl WindowState {
             return ImeStateUpdate::default();
         }
         self.ime_cursor_area = Some(area);
+        #[cfg(feature = "wayland-maliit")]
+        if let Some(maliit) = self.maliit_ime.as_ref() {
+            maliit.set_cursor(Some(area));
+        }
         let mut sent = false;
         if self.ime_allowed {
             let state = self.outgoing_ime_state();
@@ -1424,6 +1444,10 @@ impl WindowState {
     /// when the window's visible preedit owner was reset. Resetting a non-owner must not clear
     /// another seat's newer composition.
     pub(crate) fn reset_ime(&mut self) -> ImeStateUpdate {
+        #[cfg(feature = "wayland-maliit")]
+        if let Some(maliit) = self.maliit_ime.as_ref() {
+            maliit.reset();
+        }
         let state = self.outgoing_ime_state();
         let mut clear_boundary = None;
         let mut reset_owner = false;
@@ -1454,6 +1478,10 @@ impl WindowState {
     }
 
     pub(crate) fn reset_ime_with_fence(&mut self) -> (ImeStateUpdate, u64) {
+        #[cfg(feature = "wayland-maliit")]
+        if let Some(maliit) = self.maliit_ime.as_ref() {
+            maliit.reset();
+        }
         let state = self.outgoing_ime_state();
         let (resets, completion) = reset_ime_with_fence(&self.text_inputs, &state);
         let mut clear_boundary = None;
@@ -1543,6 +1571,10 @@ impl WindowState {
             return ImeStateUpdate::default();
         }
         self.ime_purpose = purpose;
+        #[cfg(feature = "wayland-maliit")]
+        if let Some(maliit) = self.maliit_ime.as_ref() {
+            maliit.set_purpose(purpose);
+        }
 
         if purpose == ImePurpose::Password {
             // Entering a password context forgets any cached text and, when there is a protocol
